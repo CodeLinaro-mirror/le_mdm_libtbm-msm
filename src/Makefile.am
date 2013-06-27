@@ -8,4 +8,4 @@ libtbm_msm_ladir = ${bufmgr_dir}
 libtbm_msm_la_LIBADD = @LIBTBM_MSM_LIBS@
 libtbm_msm_la_LDFLAGS = -module -avoid-version
 libtbm_msm_la_SOURCES = \
-	tbm_bufmgr_msm8x30.c
+	tbm_bufmgr_msm8974.c
