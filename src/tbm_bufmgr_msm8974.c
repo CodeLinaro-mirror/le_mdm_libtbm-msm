@@ -1,5 +1,5 @@
 /**************************************************************************
- * tbm_bufmgr_msm8x30.c
+ * tbm_bufmgr_msm8974.c
  *
  * Copyright (c) 2009, 2013 The Linux Foundation. All rights reserved.
  *
@@ -50,24 +50,27 @@
 
 #include <drm/kgsl_drm.h>
 
+#undef DEBUG
 #define ALIGN(_v, _d) (((_v) + ((_d) - 1)) & ~((_d) - 1))
-#define DEBUG
 
 #ifdef DEBUG
-static int bDebug = 1;
-#define DBG(...) if(bDebug&0x1) fprintf(stderr, __VA_ARGS__)
+#define LOG_TAG	"TBM_BACKEND"
+#include <dlog.h>
+static int bDebug = 0;
+//#define DBG(...) if(bDebug&0x1) fprintf(stderr, __VA_ARGS__)
+#define DBG(...)    if(bDebug&01) LOGD(__VA_ARGS__)
 #else
 #define DBG(...)
 #endif
 
 /* check condition */
-#define MSM8X30_RETURN_IF_FAIL(cond) {\
+#define MSM_RETURN_IF_FAIL(cond) {\
     if (!(cond)) {\
         fprintf (stderr, "[%s] : '%s' failed.\n", __FUNCTION__, #cond);\
         return;\
     }\
 }
-#define MSM8X30_RETURN_VAL_IF_FAIL(cond, val) {\
+#define MSM_RETURN_VAL_IF_FAIL(cond, val) {\
     if (!(cond)) {\
         fprintf (stderr, "[%s] : '%s' failed.\n", __FUNCTION__, #cond);\
         return val;\
@@ -79,11 +82,12 @@ static int bDebug = 1;
 #define MSM_DRM_MEMTYPE_SMI          1
 #define MSM_DRM_MEMTYPE_KMEM         2
 #define MSM_DRM_MEMTYPE_KMEM_NOCACHE 3
+#define MSM_DRM_MEMTYPE_SECURE         4
 
 typedef struct _tbm_bo_msm
 {
     int fd;						/*!< DRM file descriptor for the buffer object */
-    int ion_fd;
+    int ion_fd;                               /*!< DRM ion_fd */
     unsigned int name;			/*!< DRM buffer name for shared objects */
     int memtype;
     unsigned int size;			/*!< Size of the buffer */
@@ -117,7 +121,7 @@ char* STR_DEVICE[]=
 };
 
 static int
-msm_drm_bo_set_memtype(tbm_bo_msm *bo_msm)
+tbm_bo_set_memtype(tbm_bo_msm *bo_msm)
 {
     int ret;
     struct drm_kgsl_gem_memtype mtype;
@@ -125,37 +129,63 @@ msm_drm_bo_set_memtype(tbm_bo_msm *bo_msm)
     if (bo_msm == NULL || bo_msm->handle == 0)
 	return -1;
 
-    /* Only fail the ioctl() once - the other times just quietly
-     * force the mode to EBI - see below */
-
     memset(&mtype, 0, sizeof(mtype));
     mtype.handle = bo_msm->handle;
     mtype.type = bo_msm->memtype;
 
     ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_SETMEMTYPE, &mtype);
     if (ret < 0) {
-	/* If the ioctl() isn't supported, then the legacy behavior
-	 * is to put everything is in EBI */
-
 	if (errno == EINVAL) {
 	    DBG("DRM:  DRM_IOCTL_KGSL_GEM_SETMEMTYPE is not supported.\n");
-	    DBG("      All offscreen memory will be in EBI\n");
-
-	    bo_msm->memtype = DRM_KGSL_GEM_TYPE_EBI;
-
-            /* Set a flag so we don't come in here and fail for every
-	     * allocation */
-	    return 0;
+	    return -1;
 	}
     }
 
     return ret;
 }
 
-static int
-tbm_msm8x30_funcs_bo_size(tbm_bo bo)
+int
+tbm_bo_get_memtype(tbm_bo_msm *bo_msm)
 {
-    MSM8X30_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
+    struct drm_kgsl_gem_memtype mtype;
+    int ret;
+
+    if (bo_msm == NULL || bo_msm->handle == 0)
+	return -1;
+
+    memset(&mtype, 0, sizeof(mtype));
+    mtype.handle = bo_msm->handle;
+
+    ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_GETMEMTYPE, &mtype);
+
+    if (ret < 0)
+    {
+        DBG("[libtbm-msm8974:%d] %s  DRM_IOCTL_KGSL_GEM_GETMEMTYPE failed. \n", getpid(), __FUNCTION__);
+        DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+        return ret;
+    }
+
+    switch(mtype.type)
+    {
+        case DRM_KGSL_GEM_TYPE_KMEM:
+            return MSM_DRM_MEMTYPE_KMEM;
+        case DRM_KGSL_GEM_TYPE_KMEM_NOCACHE:
+            return MSM_DRM_MEMTYPE_KMEM_NOCACHE;
+        case DRM_KGSL_GEM_TYPE_EBI:
+            return MSM_DRM_MEMTYPE_EBI;
+        case DRM_KGSL_GEM_TYPE_SMI:
+            return MSM_DRM_MEMTYPE_SMI;
+        case DRM_KGSL_GEM_TYPE_MEM_SECURE:
+            return MSM_DRM_MEMTYPE_SECURE;
+    }
+
+    return -1;
+}
+
+static int
+tbm_msm8974_funcs_bo_size(tbm_bo bo)
+{
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
 
     tbm_bo_msm *bo_msm;
 
@@ -191,15 +221,15 @@ _tbm_bo_free(tbm_bo_msm *bo_msm)
         ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_UNBIND_GPU, &bind);
         if (ret < 0)
         {
-            DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_KGSL_GEM_UNBIND_GPU failed\n", getpid(), __FUNCTION__, __LINE__);
-            DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+            DBG("[libtbm-msm8974:%d] error %s:%d DRM_IOCTL_KGSL_GEM_UNBIND_GPU failed\n", getpid(), __FUNCTION__, __LINE__);
+            DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
         }
 
         for(i = 0; i < bo_msm->count; i++)
             bo_msm->gpuaddr[i] = 0;
-        bo_msm->gpu_mapped = 0;
     }
 
+    /* close ion_fd */
     if (bo_msm->ion_fd > 0)
     {
         close(bo_msm->ion_fd);
@@ -211,15 +241,15 @@ _tbm_bo_free(tbm_bo_msm *bo_msm)
     ret = ioctl(bo_msm->fd, DRM_IOCTL_GEM_CLOSE, &gemclose);
     if (ret < 0)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_GEM_CLOSE failed\n", getpid(), __FUNCTION__, __LINE__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+        DBG("[libtbm-msm8974:%d] error %s:%d DRM_IOCTL_GEM_CLOSE failed\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
     }
 
     free(bo_msm);
 }
 
 static void
-tbm_msm8x30_funcs_bo_free(tbm_bo bo)
+tbm_msm8974_funcs_bo_free(tbm_bo bo)
 {
     tbm_bo_msm *bo_msm;
 
@@ -227,7 +257,7 @@ tbm_msm8x30_funcs_bo_free(tbm_bo bo)
         return;
 
     bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
-    MSM8X30_RETURN_IF_FAIL (bo_msm!=NULL);
+    MSM_RETURN_IF_FAIL (bo_msm!=NULL);
 
     _tbm_bo_free(bo_msm);
 
@@ -240,13 +270,12 @@ tbm_msm8x30_funcs_bo_free(tbm_bo bo)
  * \return 0 on success or -1 on failure
  */
 static void *
-tbm_msm8x30_funcs_bo_alloc(tbm_bo bo, int size, int flags)
+tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
 {
-    MSM8X30_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
 
     struct drm_kgsl_gem_create create;
     struct drm_kgsl_gem_alloc alloc;
-    struct drm_kgsl_gem_get_ion_fd ionfdioctl;
     tbm_bo_msm *bo_msm;
     tbm_bufmgr_msm *bufmgr_msm;
 
@@ -255,15 +284,16 @@ tbm_msm8x30_funcs_bo_alloc(tbm_bo bo, int size, int flags)
     size = (size + (getpagesize() - 1)) & ~(getpagesize() - 1);
     if( size == 0 )
         return NULL;
-   
-    size = ALIGN(size,32);
+
+	// FIXME: Qualcomm ES2 used 32bytes aligned data.
+    //size = ALIGN(size,32);
 
     bufmgr_msm = (tbm_bufmgr_msm *)tbm_backend_get_bufmgr_priv(bo);
-    MSM8X30_RETURN_VAL_IF_FAIL (bufmgr_msm!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bufmgr_msm!=NULL, 0);
 
     if (bufmgr_msm->fd == 0)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d drm fd is not exist\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] error %s:%d drm fd is not exist\n", getpid(), __FUNCTION__, __LINE__);
         return NULL;
     }
 
@@ -273,15 +303,15 @@ tbm_msm8x30_funcs_bo_alloc(tbm_bo bo, int size, int flags)
     ret = ioctl(bufmgr_msm->fd, DRM_IOCTL_KGSL_GEM_CREATE, &create);
     if (ret < 0)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_KGSL_GEM_CREATE failed\n", getpid(), __FUNCTION__, __LINE__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+        DBG("[libtbm-msm8974:%d] error %s:%d DRM_IOCTL_KGSL_GEM_CREATE failed\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
         return NULL;
     }
 
     bo_msm = calloc(1, sizeof(tbm_bo_msm));
     if(bo_msm == NULL)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d tbm_bo_msm alloc failed\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] error %s:%d tbm_bo_msm alloc failed\n", getpid(), __FUNCTION__, __LINE__);
         return NULL;
     }
 
@@ -290,9 +320,15 @@ tbm_msm8x30_funcs_bo_alloc(tbm_bo bo, int size, int flags)
     bo_msm->fd = bufmgr_msm->fd;
     bo_msm->active = 0;
     bo_msm->count = 1;
-    bo_msm->memtype = DRM_KGSL_GEM_TYPE_KMEM;
     bo_msm->gpu_mapped = 0;
-    msm_drm_bo_set_memtype(bo_msm);
+
+    if( flags == TBM_BO_VENDOR )
+        bo_msm->memtype = MSM_DRM_MEMTYPE_SECURE;
+    else
+        bo_msm->memtype = MSM_DRM_MEMTYPE_KMEM;
+
+    DBG("[libtbm-msm8974:%d] %s  Set memtype = %d\n", getpid(), __FUNCTION__, bo_msm->memtype);
+    tbm_bo_set_memtype(bo_msm);
 
     memset(&alloc, 0, sizeof(alloc));
     alloc.handle = bo_msm->handle;
@@ -300,27 +336,30 @@ tbm_msm8x30_funcs_bo_alloc(tbm_bo bo, int size, int flags)
     ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_ALLOC, &alloc);
     if (ret < 0)
     {
-        DBG("[libtbm-msm8x30:%d] %s  failed to DRM_IOCTL_KGSL_GEM_ALLOC\n", getpid(), __FUNCTION__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+        DBG("[libtbm-msm8974:%d] %s  failed to DRM_IOCTL_KGSL_GEM_ALLOC\n", getpid(), __FUNCTION__);
+        DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
         free (bo_msm);
         return NULL;
     }
 
     bo_msm->offset = alloc.offset;
-    ionfdioctl.handle = bo_msm->handle;
 
-    ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_GET_ION_FD, &ionfdioctl);
-    if (ret < 0)
+    if( bo_msm->ion_fd  == 0 )
     {
-        DBG("[libtbm-msm8x30:%d] %s  failed to DRM_IOCTL_KGSL_GEM_GET_ION_FD\n", getpid(), __FUNCTION__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
-        free (bo_msm);
-		return NULL;
+        struct drm_kgsl_gem_get_ion_fd ionfdioctl;
+
+        ionfdioctl.handle = bo_msm->handle;
+        if (ioctl (bo_msm->fd, DRM_IOCTL_KGSL_GEM_GET_ION_FD, &ionfdioctl) )
+        {
+            DBG ("[libtbm-msm8x30:%d] error %s:%d Cannot ionfd=%d\n", getpid(), __FUNCTION__, __LINE__, bo_msm->handle);
+            DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+			free (bo_msm);
+            return NULL;
+        }
+        bo_msm->ion_fd = ionfdioctl.ion_fd;
     }
 
-    bo_msm->ion_fd = ionfdioctl.ion_fd;
-
-    DBG("[libtbm-msm8x30:%d] %s  Success!!\n", getpid(), __FUNCTION__);
+    DBG("[libtbm-msm8974:%d] %s  Success!!\n", getpid(), __FUNCTION__);
 
     return (void *)bo_msm;
 }
@@ -332,30 +371,29 @@ tbm_msm8x30_funcs_bo_alloc(tbm_bo bo, int size, int flags)
  * \return A pointer to the local buffer object structure or NULL on error
  */
 static void *
-tbm_msm8x30_funcs_bo_import(tbm_bo bo, unsigned int key)
+tbm_msm8974_funcs_bo_import(tbm_bo bo, unsigned int key)
 {
-    MSM8X30_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
 
     struct drm_gem_open open;
-    struct drm_kgsl_gem_get_ion_fd ionfdioctl;
     tbm_bo_msm *bo_msm;
     tbm_bufmgr_msm *bufmgr_msm;
-    struct drm_kgsl_gem_alloc alloc;
+
     int ret;
 
     bufmgr_msm = (tbm_bufmgr_msm *)tbm_backend_get_bufmgr_priv(bo);
-    MSM8X30_RETURN_VAL_IF_FAIL (bufmgr_msm!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bufmgr_msm!=NULL, 0);
 
     if (bufmgr_msm->fd == 0)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d drm fd is not exist\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] error %s:%d drm fd is not exist\n", getpid(), __FUNCTION__, __LINE__);
         return NULL;
     }
 
     bo_msm = calloc(1, sizeof(tbm_bo_msm));
     if (bo_msm == NULL)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d tbm_bo_msm alloc failed\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] error %s:%d tbm_bo_msm alloc failed\n", getpid(), __FUNCTION__, __LINE__);
         return NULL;
     }
 
@@ -365,8 +403,8 @@ tbm_msm8x30_funcs_bo_import(tbm_bo bo, unsigned int key)
     ret = ioctl(bufmgr_msm->fd, DRM_IOCTL_GEM_OPEN, &open);
     if (ret < 0)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_GEM_OPEN failed\n", getpid(), __FUNCTION__, __LINE__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+        DBG("[libtbm-msm8974:%d] error %s:%d DRM_IOCTL_GEM_OPEN failed\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
         free (bo_msm);
         return NULL;
     }
@@ -377,48 +415,43 @@ tbm_msm8x30_funcs_bo_import(tbm_bo bo, unsigned int key)
     bo_msm->name = key;
 
     bo_msm->count = -1;
+    bo_msm->offset = 0;
+    bo_msm->memtype = -1;
     bo_msm->gpu_mapped = 0;	
 
-    memset(&alloc, 0, sizeof(alloc));
-    alloc.handle = bo_msm->handle;
+    bo_msm->memtype = tbm_bo_get_memtype(bo_msm);
+    DBG("[libtbm-msm8974:%d] %s  Get memtype = %d\n", getpid(), __FUNCTION__, bo_msm->memtype);
 
-    // TODO: Do I need to this function??
-    ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_ALLOC, &alloc);
-    if (ret < 0)
+    if( bo_msm->ion_fd  == 0 )
     {
-        DBG("[libtbm-msm8x30:%d] %s  failed to DRM_IOCTL_KGSL_GEM_ALLOC\n", getpid(), __FUNCTION__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
-        return NULL;
+        struct drm_kgsl_gem_get_ion_fd ionfdioctl;
+
+        ionfdioctl.handle = bo_msm->handle;
+        if (ioctl (bo_msm->fd, DRM_IOCTL_KGSL_GEM_GET_ION_FD, &ionfdioctl) )
+        {
+            DBG ("[libtbm-msm8x30:%d] error %s:%d Cannot ionfd=%d\n", getpid(), __FUNCTION__, __LINE__, bo_msm->handle);
+            DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+			free (bo_msm);
+            return NULL;
+        }
+        bo_msm->ion_fd = ionfdioctl.ion_fd;
     }
 
-    bo_msm->offset = alloc.offset;
-
-    ionfdioctl.handle = bo_msm->handle;
-    ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_GET_ION_FD, &ionfdioctl);
-    if (ret < 0)
-    {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_KGSL_GEM_GET_ION_FD failed\n", getpid(), __FUNCTION__, __LINE__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
-        free (bo_msm);
-        return NULL;
-    }
-    bo_msm->ion_fd = ionfdioctl.ion_fd;
-
-    DBG("[libtbm-msm8x30:%d][%s] buffer->name=%d is imported!\n", getpid(), __FUNCTION__, key);
+    DBG("[libtbm-msm8974:%d][%s] buffer->name=%d is imported!\n", getpid(), __FUNCTION__, key);
     return (void *)bo_msm;
 }
 
 static unsigned int
-tbm_msm8x30_funcs_bo_export(tbm_bo bo)
+tbm_msm8974_funcs_bo_export(tbm_bo bo)
 {
-    MSM8X30_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
 
     tbm_bo_msm *bo_msm;
     struct drm_gem_flink flink;
     int ret;
 
     bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
-    MSM8X30_RETURN_VAL_IF_FAIL (bo_msm!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, 0);
 
     if( bo_msm->name == 0 )
     {
@@ -428,8 +461,8 @@ tbm_msm8x30_funcs_bo_export(tbm_bo bo)
         ret = ioctl(bo_msm->fd, DRM_IOCTL_GEM_FLINK, &flink);
         if (ret < 0)
         {
-            DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_GEM_FLINK failed\n", getpid(), __FUNCTION__, __LINE__);
-            DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+            DBG("[libtbm-msm8974:%d] error %s:%d DRM_IOCTL_GEM_FLINK failed\n", getpid(), __FUNCTION__, __LINE__);
+            DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
             return -1;
         }
 
@@ -439,7 +472,7 @@ tbm_msm8x30_funcs_bo_export(tbm_bo bo)
     return (unsigned int)bo_msm->name;
 }
 
-static int tbm_msm8x30_funcs_bo_map_cpu(tbm_bo_msm *bo_msm)
+static int _tbm_msm8974_funcs_bo_map_cpu(tbm_bo_msm *bo_msm)
 {
     int i = 0;
     int ret = 0;
@@ -448,8 +481,14 @@ static int tbm_msm8x30_funcs_bo_map_cpu(tbm_bo_msm *bo_msm)
     mapsize = bo_msm->size;
     bo_msm->offsets[0] = 0;
 
-#ifdef DRM_IOCTL_KGSL_GEM_GET_BUFINFO
+    /* Already mapped */
+    if (bo_msm->hostptr != NULL)
     {
+        DBG("[libtbm-msm8974:%d] %s:%d bo_msm->hostptr is already mapped\n", getpid(), __FUNCTION__, __LINE__);
+        return 1;
+    }
+
+#ifdef DRM_IOCTL_KGSL_GEM_GET_BUFINFO
 	struct drm_kgsl_gem_bufinfo bufinfo;
 	bufinfo.handle = bo_msm->handle;
 
@@ -466,24 +505,8 @@ static int tbm_msm8x30_funcs_bo_map_cpu(tbm_bo_msm *bo_msm)
 
 	    mapsize = bo_msm->size * bo_msm->count;
 	}
-    }
-    DBG("[libtbm-msm8x30:%d] %s:%d buffer->name=%d count=%d active=%d\n", getpid(), __FUNCTION__, __LINE__, bo_msm->name, bo_msm->count, bo_msm->active);
+    DBG("[libtbm-msm8974:%d] %s:%d buffer->name=%d count=%d active=%d\n", getpid(), __FUNCTION__, __LINE__, bo_msm->name, bo_msm->count, bo_msm->active);
 #endif
-
-    /* Already mapped */
-    if (bo_msm->hostptr != NULL)
-    {
-        DBG("[libtbm-msm8x30:%d] %s:%d bo_msm->hostptr is already mapped\n", getpid(), __FUNCTION__, __LINE__);
-        return 0;
-    }
-
-    if (!bo_msm->ion_fd) {
-	if (ret)
-	{
-		DBG("[libtbm-msm8x30:%d] error %s:%d DRM:  Unable to allocate: bo_msm->ion_fd is NULL\n", getpid(), __FUNCTION__, __LINE__);
-		return ret;
-	}
-    }
 
     if (ret == 0)
     {
@@ -491,12 +514,12 @@ static int tbm_msm8x30_funcs_bo_map_cpu(tbm_bo_msm *bo_msm)
     }
     else
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM: DRM_IOCTL_KGSL_GEM_GET_BUFINFO failed:%m\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] error %s:%d DRM: DRM_IOCTL_KGSL_GEM_GET_BUFINFO failed:%m\n", getpid(), __FUNCTION__, __LINE__);
         return -1;
     }
 
     if (bo_msm->hostptr == MAP_FAILED) {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM:  Unable to map: %m\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] error %s:%d DRM:  Unable to map: %m\n", getpid(), __FUNCTION__, __LINE__);
         return -1;
     }
 
@@ -506,53 +529,51 @@ static int tbm_msm8x30_funcs_bo_map_cpu(tbm_bo_msm *bo_msm)
     return ret;
 }
 
-static int tbm_msm8x30_funcs_bo_map_gpu(tbm_bo_msm *bo_msm)
+static int _tbm_msm8974_funcs_bo_map_gpu(tbm_bo_msm *bo_msm)
 {
     struct drm_kgsl_gem_bind_gpu bind;
-    int ret,i;
-
-    if (bo_msm == NULL)
-        return -1;
+    int ret;
 
     if (bo_msm->gpuaddr[0])
     {
-        DBG("[libtbm-msm8x30:%d] %s:%d bo_msm->gpuaddr is already mapped\n", getpid(), __FUNCTION__, __LINE__);
-        return 1;
-	}
-
-    if (bo_msm->gpu_mapped && bo_msm->gpuaddr[0])
-    {
-        DBG("[libtbm-msm8x30:%d] error %s:%d bo_msm->gpu_mapped is true and bo_msm->gpuaddr is not null\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] %s:%d bo_msm->gpuaddr is already mapped\n", getpid(), __FUNCTION__, __LINE__);
         return 1;
     }
-
     bind.handle = bo_msm->handle;
 
     ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_BIND_GPU, &bind);
     if (ret < 0)
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_KGSL_GEM_BIND_GPU\n", getpid(), __FUNCTION__, __LINE__);
-        DBG("[libtbm-msm8x30:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
-        return -1;
+        DBG("[libtbm-msm8974:%d] error %s:%d DRM_IOCTL_KGSL_GEM_BIND_GPU\n", getpid(), __FUNCTION__, __LINE__);
+        DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(), __FUNCTION__, strerror(errno));
+        return ret;
     }
     bo_msm->gpu_mapped = 1;
 
-    struct drm_kgsl_gem_bufinfo bufinfo;
-    bufinfo.handle = bo_msm->handle;
-    ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_GET_BUFINFO, &bufinfo);
-    if(ret)
-    {
-        DBG("[libtbm-msm8x30:%d] error %s:%d DRM_IOCTL_KGSL_GEM_GET_BUFINFO\n", getpid(), __FUNCTION__, __LINE__);
-        return -1;
-    }
+	// FIXME: After GPU_BIND, is bind.gpuptr same as bufinfo.gpuaddr[i]??
+    bo_msm->gpuaddr[0] = bind.gpuptr;
 
-    for (i = 0; i < bufinfo.count; i++) {
-        bo_msm->gpuaddr[i] = bufinfo.gpuaddr[i];
+#ifdef DRM_IOCTL_KGSL_GEM_GET_BUFINFO
+	int i;
+	struct drm_kgsl_gem_bufinfo bufinfo;
+	bufinfo.handle = bo_msm->handle;
+
+	ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_GET_BUFINFO, &bufinfo);
+
+	for(i = 0; !ret && i < bufinfo.count; i++)
+	{
+	    bo_msm->gpuaddr[i] = bufinfo.gpuaddr[i];
         bo_msm->offsets[i] = bufinfo.offset[i];
     }
-
+    DBG("[libtbm-msm8974:%d] %s:%d bo_msm->count=%d active=%d\n", getpid(), __FUNCTION__, __LINE__, bo_msm->count, bo_msm->active);
     bo_msm->count = bufinfo.count;
     bo_msm->active = bufinfo.active;
+#endif
+
+
+
+    /* If the ioctls are in place, then get the buffer info to get the GPU
+       addresses directly */
 
     return 1;
 }
@@ -561,33 +582,42 @@ static int tbm_msm8x30_funcs_bo_map_gpu(tbm_bo_msm *bo_msm)
  *  In KGSL-DRM,
  *      TBM_DEVICE_DEFAULT      : return gem handle
  *      TBM_DEVICE_CPU             : return virtual address
- *      TBM_DEVICE_2D               : return ion_fd
+ *      TBM_DEVICE_2D/MM         : return ion_fd
  *      TBM_DEVICE_3D               : return gpu address. ( This is physical address )
  */
 static tbm_bo_handle
-tbm_msm8x30_funcs_bo_map(tbm_bo bo, int device, int opt)
+tbm_msm8974_funcs_bo_map(tbm_bo bo, int device, int opt)
 {
-    MSM8X30_RETURN_VAL_IF_FAIL (bo!=NULL, (tbm_bo_handle) NULL);
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, (tbm_bo_handle) NULL);
 
     tbm_bo_msm *bo_msm;
     tbm_bo_handle ret;
 
     bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
-    MSM8X30_RETURN_VAL_IF_FAIL (bo_msm!=NULL, (tbm_bo_handle) NULL);
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, (tbm_bo_handle) NULL);
+
+    if( bo_msm->memtype == MSM_DRM_MEMTYPE_SECURE )
+    {
+        if( device == TBM_DEVICE_CPU || device == TBM_DEVICE_3D )
+        {
+            DBG("[libtbm-msm8974:%d] %s:%d MSM_DRM_MEMTYPE_SECURE is not support %s device\n", getpid(), __FUNCTION__, __LINE__, STR_DEVICE[device]);
+            return (tbm_bo_handle) NULL;
+        }
+    }
 
     if( device == TBM_DEVICE_CPU )
     {
-        tbm_msm8x30_funcs_bo_map_cpu(bo_msm);
+        _tbm_msm8974_funcs_bo_map_cpu(bo_msm);
         // FIXME: need to verify bo_msm->active!!
 	 ret.ptr = bo_msm->virtaddr[bo_msm->active];;
     }
     else if( device == TBM_DEVICE_3D )
     {
-        tbm_msm8x30_funcs_bo_map_gpu(bo_msm);
+        _tbm_msm8974_funcs_bo_map_gpu(bo_msm);
         // FIXME: need to verify bo_msm->active!!
         ret.u32 = (uint32_t)bo_msm->gpuaddr[bo_msm->active];
     }
-    else if( device == TBM_DEVICE_2D )
+    else if( device == TBM_DEVICE_2D || device == TBM_DEVICE_MM )
     {
         ret.s32 = (uint32_t)bo_msm->ion_fd;
     }
@@ -597,72 +627,72 @@ tbm_msm8x30_funcs_bo_map(tbm_bo bo, int device, int opt)
     }
     else
     {
-        DBG("[libtbm-msm8x30:%d] error %s:%d Device(%s) is not supported in tbm_msm\n", getpid(), __FUNCTION__, __LINE__, STR_DEVICE[device]);
+        DBG("[libtbm-msm8974:%d] error %s:%d Device(%s) is not supported in tbm_msm\n", getpid(), __FUNCTION__, __LINE__, STR_DEVICE[device]);
         return (tbm_bo_handle) NULL;
     }
 
-    DBG("[libtbm-msm8x30:%d] %s:%d device_type=%d bo_msm->count=%d active=%d\n", getpid(), __FUNCTION__, __LINE__, device, bo_msm->count, bo_msm->active);
+    DBG("[libtbm-msm8974:%d] %s:%d device_type=%d bo_msm->count=%d active=%d\n", getpid(), __FUNCTION__, __LINE__, device, bo_msm->count, bo_msm->active);
     return ret;
 }
 
 static tbm_bo_handle
-tbm_msm8x30_funcs_bo_get_handle(tbm_bo bo, int device)
+tbm_msm8974_funcs_bo_get_handle(tbm_bo bo, int device)
 {
-    MSM8X30_RETURN_VAL_IF_FAIL (bo!=NULL, (tbm_bo_handle) NULL);
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, (tbm_bo_handle) NULL);
 
     tbm_bo_handle ret=(tbm_bo_handle)NULL;
 
-    ret = tbm_msm8x30_funcs_bo_map(bo, device, 0);
+    ret = tbm_msm8974_funcs_bo_map(bo, device, 0);
 
     return ret;
 }
 
 static int
-tbm_msm8x30_funcs_bo_unmap(tbm_bo bo)
+tbm_msm8974_funcs_bo_unmap(tbm_bo bo)
 {
     /* To be implemented .. */
     return 1;
 }
 
 static int
-tbm_msm8x30_funcs_bo_get_global_key(tbm_bo bo)
+tbm_msm8974_funcs_bo_get_global_key(tbm_bo bo)
 {
-    MSM8X30_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
 
     tbm_bo_msm *bo_msm;
 
     bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
-    MSM8X30_RETURN_VAL_IF_FAIL (bo_msm!=NULL, 0);
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, 0);
 
     if (!bo_msm->name)
     {
         if (!bo_msm->fd)
             return -1;
 
-        bo_msm->name = tbm_msm8x30_funcs_bo_export(bo);
+        bo_msm->name = tbm_msm8974_funcs_bo_export(bo);
     }
 
     return bo_msm->name;
 }
 
 static int
-tbm_msm8x30_bo_lock(tbm_bo bo)
+tbm_msm8974_bo_lock(tbm_bo bo)
 {
 	// TODO: It will be implemented by genlock.
 	return 1;
 }
 
 static int
-tbm_msm8x30_bo_unlock(tbm_bo bo)
+tbm_msm8974_bo_unlock(tbm_bo bo)
 {
 	// TODO: It will be implemented by genlock.
 	return 1;
 }
 
 static void
-tbm_msm8x30_funcs_bufmgr_deinit(void *priv)
+tbm_msm8974_funcs_bufmgr_deinit(void *priv)
 {
-    MSM8X30_RETURN_IF_FAIL (priv!=NULL);
+    MSM_RETURN_IF_FAIL (priv!=NULL);
 
     tbm_bufmgr_msm *bufmgr_msm = (tbm_bufmgr_msm *)priv;
 
@@ -686,14 +716,14 @@ tbm_msm8x30_funcs_bufmgr_deinit(void *priv)
 
 MODULEINITPPROTO (init_tbm_bufmgr_priv);
 
-static TBMModuleVersionInfo MSM8x30VersRec =
+static TBMModuleVersionInfo MSM8974VersRec =
 {
-    "MSM8x30",
+    "MSM8974",
     "Samsung",
     TBM_ABI_VERSION,
 };
 
-TBMModuleData tbmModuleData = { &MSM8x30VersRec, init_tbm_bufmgr_priv};
+TBMModuleData tbmModuleData = { &MSM8974VersRec, init_tbm_bufmgr_priv};
 
 int
 init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
@@ -707,7 +737,7 @@ init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
     bufmgr_msm = calloc(1, sizeof(tbm_bufmgr_msm));
     if(!bufmgr_msm)
     {
-        DBG("[libtbm-msm8x30:%d] error: Fail to alloc bufmgr_msm!\n", getpid());
+        DBG("[libtbm-msm8974:%d] error: Fail to alloc bufmgr_msm!\n", getpid());
         return 0;
     }
 
@@ -727,19 +757,19 @@ init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
     bufmgr_backend->flags = TBM_CACHE_CTRL_BACKEND|TBM_LOCK_CTRL_BACKEND;
 
     bufmgr_backend->priv = (void *)bufmgr_msm;
-    bufmgr_backend->bufmgr_deinit = tbm_msm8x30_funcs_bufmgr_deinit,
-    bufmgr_backend->bo_size = tbm_msm8x30_funcs_bo_size,
-    bufmgr_backend->bo_alloc = tbm_msm8x30_funcs_bo_alloc,
-    bufmgr_backend->bo_free = tbm_msm8x30_funcs_bo_free,
-    bufmgr_backend->bo_import = tbm_msm8x30_funcs_bo_import,
-    bufmgr_backend->bo_export = tbm_msm8x30_funcs_bo_export,
-    bufmgr_backend->bo_get_handle = tbm_msm8x30_funcs_bo_get_handle,
-    bufmgr_backend->bo_map = tbm_msm8x30_funcs_bo_map,
-    bufmgr_backend->bo_unmap = tbm_msm8x30_funcs_bo_unmap,
+    bufmgr_backend->bufmgr_deinit = tbm_msm8974_funcs_bufmgr_deinit,
+    bufmgr_backend->bo_size = tbm_msm8974_funcs_bo_size,
+    bufmgr_backend->bo_alloc = tbm_msm8974_funcs_bo_alloc,
+    bufmgr_backend->bo_free = tbm_msm8974_funcs_bo_free,
+    bufmgr_backend->bo_import = tbm_msm8974_funcs_bo_import,
+    bufmgr_backend->bo_export = tbm_msm8974_funcs_bo_export,
+    bufmgr_backend->bo_get_handle = tbm_msm8974_funcs_bo_get_handle,
+    bufmgr_backend->bo_map = tbm_msm8974_funcs_bo_map,
+    bufmgr_backend->bo_unmap = tbm_msm8974_funcs_bo_unmap,
     bufmgr_backend->bo_cache_flush = NULL,
-    bufmgr_backend->bo_get_global_key = tbm_msm8x30_funcs_bo_get_global_key,
-    bufmgr_backend->bo_lock = tbm_msm8x30_bo_lock;
-    bufmgr_backend->bo_unlock = tbm_msm8x30_bo_unlock;
+    bufmgr_backend->bo_get_global_key = tbm_msm8974_funcs_bo_get_global_key,
+    bufmgr_backend->bo_lock = tbm_msm8974_bo_lock;
+    bufmgr_backend->bo_unlock = tbm_msm8974_bo_unlock;
     
     if (!tbm_backend_init (bufmgr, bufmgr_backend))
     {
@@ -752,11 +782,11 @@ init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
 #ifdef DEBUG
     {
         char* env;
-        env = getenv("TBM_MSM8x30_DEBUG");
+        env = getenv("TBM_MSM8974_DEBUG");
         if(env)
         {
             bDebug = atoi(env);
-            fprintf(stderr, "TBM_MSM8x30_DEBUG=%s\n", env);
+            fprintf(stderr, "TBM_MSM8974_DEBUG=%s\n", env);
         }
         else
         {
@@ -765,7 +795,7 @@ init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
     }
 #endif
 
-    DBG("[libtbm-msm8x30:%d] %s fd:%d\n", getpid(), __FUNCTION__, fd);
+    DBG("[libtbm-msm8974:%d] %s fd:%d\n", getpid(), __FUNCTION__, fd);
 
     return 1;
 }
