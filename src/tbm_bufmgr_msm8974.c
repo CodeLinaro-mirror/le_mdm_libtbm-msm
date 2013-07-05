@@ -49,6 +49,7 @@
 #include <xf86drm.h>
 
 #include <drm/kgsl_drm.h>
+#include <genlock.h>
 
 #undef DEBUG
 #define ALIGN(_v, _d) (((_v) + ((_d) - 1)) & ~((_d) - 1))
@@ -101,6 +102,10 @@ typedef struct _tbm_bo_msm
     int active;					/*!< Currently active sub-buffer in the object */
     unsigned long long offset;	/*!< Mmap() offset for the object */
     int gpu_mapped;                    /*!< Flag if the current bo was mapped */
+#ifdef USE_GENLOCK
+    genlock_data_t gLockData;
+    genlock_lock_type_t gLockType;
+#endif
 }tbm_bo_msm;
 
 typedef struct _tbm_bufmgr_msm
@@ -119,6 +124,9 @@ char* STR_DEVICE[]=
     "3D",
     "MM"
 };
+
+static unsigned int
+tbm_msm8974_funcs_bo_export(tbm_bo bo);
 
 static int
 tbm_bo_set_memtype(tbm_bo_msm *bo_msm)
@@ -236,6 +244,21 @@ _tbm_bo_free(tbm_bo_msm *bo_msm)
         bo_msm->ion_fd = 0;
     }
 
+#ifdef USE_GENLOCK
+    if( bo_msm->gLockData.genlockHandle > 0 && bo_msm->gLockData.genlockPrivFd > 0)
+    {
+        DBG("[PID=%d][%s:%d] genlock_release_lock call. handle=%d privFd=%d\n", getpid(), __FUNCTION__, __LINE__,bo_msm->gLockData.genlockHandle, bo_msm->gLockData.genlockPrivFd);
+        if( genlock_release_lock(&bo_msm->gLockData) != GENLOCK_NO_ERROR )
+        {
+            DBG(" error %s:%d genlock_release_lock failed\n", __FUNCTION__, __LINE__);
+            DBG(" %s  Reason : %s\n", __FUNCTION__, strerror(errno));
+        }
+
+        bo_msm->gLockData.genlockHandle = 0;
+        bo_msm->gLockData.genlockPrivFd = 0;
+    }
+#endif
+
     memset(&gemclose, 0, sizeof(gemclose));
     gemclose.handle = bo_msm->handle;
     ret = ioctl(bo_msm->fd, DRM_IOCTL_GEM_CLOSE, &gemclose);
@@ -278,6 +301,10 @@ tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
     struct drm_kgsl_gem_alloc alloc;
     tbm_bo_msm *bo_msm;
     tbm_bufmgr_msm *bufmgr_msm;
+
+#ifdef USE_GENLOCK
+    struct drm_kgsl_gem_glockinfo glockinfo;
+#endif
 
     int ret;
 
@@ -358,8 +385,35 @@ tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
         }
         bo_msm->ion_fd = ionfdioctl.ion_fd;
     }
-
     DBG("[libtbm-msm8974:%d] %s  Success!!\n", getpid(), __FUNCTION__);
+#ifdef USE_GENLOCK
+    bo_msm->gLockData.genlockPrivFd = 0;
+    bo_msm->gLockData.genlockHandle = 0;
+
+    if( genlock_create_lock(&bo_msm->gLockData)!= GENLOCK_NO_ERROR)
+    {
+        DBG (" %s:%d GENLOCK CREATE LOCK failed\n", __FUNCTION__, __LINE__);
+        DBG(" %s  Reason : %s\n", __FUNCTION__, strerror(errno));
+        free (bo_msm);
+        return NULL;
+    }
+    else
+    {
+        DBG (" %s:%d genlock_create_lock is success. lockfd=%d, handle=%d\n",
+            __FUNCTION__, __LINE__,
+            bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+
+        glockinfo.handle = bo_msm->handle;
+        glockinfo.glockhandle[0] = bo_msm->gLockData.genlockPrivFd;
+        ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_SET_GLOCK_HANDLES_INFO, &glockinfo);
+        if( ret < 0 )
+        {
+            DBG (" %s:%d GEM_SET_GLOCK_HANDLES_INFO failed\n", __FUNCTION__, __LINE__);
+            DBG(" %s  Reason : %s\n", __FUNCTION__, strerror(errno));
+        }
+    }
+#endif
+    DBG(" %s  Success!!\n", __FUNCTION__);
 
     return (void *)bo_msm;
 }
@@ -378,6 +432,10 @@ tbm_msm8974_funcs_bo_import(tbm_bo bo, unsigned int key)
     struct drm_gem_open open;
     tbm_bo_msm *bo_msm;
     tbm_bufmgr_msm *bufmgr_msm;
+
+#ifdef USE_GENLOCK
+    struct drm_kgsl_gem_glockinfo glockinfo;
+#endif
 
     int ret;
 
@@ -437,7 +495,36 @@ tbm_msm8974_funcs_bo_import(tbm_bo bo, unsigned int key)
         bo_msm->ion_fd = ionfdioctl.ion_fd;
     }
 
-    DBG("[libtbm-msm8974:%d][%s] buffer->name=%d is imported!\n", getpid(), __FUNCTION__, key);
+#ifdef USE_GENLOCK
+    memset(&glockinfo, 0, sizeof(glockinfo));
+    glockinfo.handle = bo_msm->handle;
+
+    if(ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_GET_GLOCK_HANDLES_INFO, &glockinfo))
+    {
+        DBG (" %s:%d GET_GLOCK_HANDLES_INFO failed \n",  __FUNCTION__, __LINE__);
+        DBG(" %s  Reason : %s\n",  __FUNCTION__, strerror(errno));
+        free (bo_msm);
+        return NULL;
+    }
+
+    // FIXME: glockinfo.glockhandle is array type? Should be check!
+    bo_msm->gLockData.genlockHandle = glockinfo.glockhandle[0];
+    if(genlock_attach_lock(&bo_msm->gLockData) != GENLOCK_NO_ERROR)
+    {
+        DBG (" %s:%d genlock_attach_lock failed \n",  __FUNCTION__, __LINE__);
+        DBG(" %s genlockPrivFd=%d genlockhandle=%d  Reason : %s\n",  __FUNCTION__, bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle, strerror(errno));
+        free (bo_msm);
+        return NULL;
+    }
+    else
+    {
+        DBG (" %s:%d GENLOCK genlock_attach_lock is success! lockfd=%d, handle=%d\n",
+				 __FUNCTION__, __LINE__,
+				bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    }
+#endif
+
+	DBG("[%s] buffer->name=%d is imported!\n",  __FUNCTION__, key);
     return (void *)bo_msm;
 }
 
@@ -676,16 +763,85 @@ tbm_msm8974_funcs_bo_get_global_key(tbm_bo bo)
 }
 
 static int
-tbm_msm8974_bo_lock(tbm_bo bo)
+tbm_msm8974_bo_lock(tbm_bo bo, int device, int option)
 {
-	// TODO: It will be implemented by genlock.
+#ifdef USE_GENLOCK
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, -1);
+
+    tbm_bo_msm *bo_msm;
+    genlock_lock_type_t gLockType=0;
+
+    if( option == TBM_OPTION_READ )
+        gLockType = GENLOCK_READ_LOCK;
+    else
+        gLockType = GENLOCK_WRITE_LOCK;
+
+    bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, -1);
+
+    if( bo_msm->gLockData.genlockHandle <= 0 || bo_msm->gLockData.genlockPrivFd <= 0 )
+    {
+        DBG(" error: bo_msm->gLockData is not initialied\n");
+        return -1;
+    }
+
+    DBG (" %s:%d GEN TRY LOCK flink_id=%d lockfd=%d, handle=%d\n",
+                __FUNCTION__, __LINE__, bo_msm->name,
+                bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    if( genlock_lock_buffer(&bo_msm->gLockData, gLockType, GENLOCK_MAX_TIMEOUT)!= GENLOCK_NO_ERROR)
+    {
+        DBG (" %s:%d Unable to take [%d] lock. flink id=%d lockfd=%d lockhandle=%d\n",
+                 __FUNCTION__, __LINE__, gLockType,
+                 bo_msm->name, bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+        DBG(" %s  Reason : %s\n",  __FUNCTION__, strerror(errno));
+        return -1;
+    }
+    else
+    {
+        DBG (" %s:%d GEN LOCK flink_id=%d lockfd=%d, handle=%d\n",
+                __FUNCTION__, __LINE__, bo_msm->name,
+                bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    }
+#endif
 	return 1;
 }
 
 static int
 tbm_msm8974_bo_unlock(tbm_bo bo)
 {
-	// TODO: It will be implemented by genlock.
+#ifdef USE_GENLOCK
+    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, -1);
+
+    tbm_bo_msm *bo_msm;
+
+    bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, -1);
+
+    if( bo_msm->gLockData.genlockHandle <= 0 || bo_msm->gLockData.genlockPrivFd <= 0 )
+    {
+        DBG(" error: bo_msm->gLockData is not initialied\n");
+        return -1;
+    }
+
+    DBG (" %s:%d GEN TRY UNLOCK flink_id=%d lockfd=%d, handle=%d\n",
+			 __FUNCTION__, __LINE__, bo_msm->name,
+			bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    if( genlock_unlock_buffer(&bo_msm->gLockData)!= GENLOCK_NO_ERROR)
+    {
+        DBG (" %s:%d Unable to unlock. flink id=%d lockfd=%d lockhandle=%d\n",
+				 __FUNCTION__, __LINE__,
+				bo_msm->name, bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+        DBG(" %s  Reason : %s\n",  __FUNCTION__, strerror(errno));
+        return -1;
+    }
+    else
+    {
+        DBG (" %s:%d GEN UNLOCK flink_id=%d lockfd=%d, handle=%d\n",
+				 __FUNCTION__, __LINE__, bo_msm->name,
+				bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    }
+#endif
+
 	return 1;
 }
 
@@ -768,7 +924,8 @@ init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
     bufmgr_backend->bo_unmap = tbm_msm8974_funcs_bo_unmap,
     bufmgr_backend->bo_cache_flush = NULL,
     bufmgr_backend->bo_get_global_key = tbm_msm8974_funcs_bo_get_global_key,
-    bufmgr_backend->bo_lock = tbm_msm8974_bo_lock;
+    bufmgr_backend->bo_lock = NULL;
+    bufmgr_backend->bo_lock2 = tbm_msm8974_bo_lock; /* bo_lock2 has device and opt parameter */
     bufmgr_backend->bo_unlock = tbm_msm8974_bo_unlock;
     
     if (!tbm_backend_init (bufmgr, bufmgr_backend))
