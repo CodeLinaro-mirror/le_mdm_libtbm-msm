@@ -352,7 +352,7 @@ tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
     if( flags == TBM_BO_VENDOR )
         bo_msm->memtype = MSM_DRM_MEMTYPE_SECURE;
     else
-        bo_msm->memtype = MSM_DRM_MEMTYPE_KMEM;
+        bo_msm->memtype = MSM_DRM_MEMTYPE_KMEM_NOCACHE;
 
     DBG("[libtbm-msm8974:%d] %s  Set memtype = %d\n", getpid(), __FUNCTION__, bo_msm->memtype);
     tbm_bo_set_memtype(bo_msm);
