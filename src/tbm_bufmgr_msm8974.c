@@ -103,8 +103,9 @@ typedef struct _tbm_bo_msm
     unsigned long long offset;	/*!< Mmap() offset for the object */
     int gpu_mapped;                    /*!< Flag if the current bo was mapped */
 #ifdef USE_GENLOCK
-    genlock_data_t gLockData;
-    genlock_lock_type_t gLockType;
+	genlock_data_t gLockData;
+	genlock_lock_type_t gLockType;
+    int opt_vendor_set;
 #endif
 }tbm_bo_msm;
 
@@ -256,6 +257,7 @@ _tbm_bo_free(tbm_bo_msm *bo_msm)
 
         bo_msm->gLockData.genlockHandle = 0;
         bo_msm->gLockData.genlockPrivFd = 0;
+        bo_msm->opt_vendor_set = 0;
     }
 #endif
 
@@ -389,6 +391,7 @@ tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
 #ifdef USE_GENLOCK
     bo_msm->gLockData.genlockPrivFd = 0;
     bo_msm->gLockData.genlockHandle = 0;
+    bo_msm->opt_vendor_set = 0;
 
     if( genlock_create_lock(&bo_msm->gLockData)!= GENLOCK_NO_ERROR)
     {
@@ -475,7 +478,7 @@ tbm_msm8974_funcs_bo_import(tbm_bo bo, unsigned int key)
     bo_msm->count = -1;
     bo_msm->offset = 0;
     bo_msm->memtype = -1;
-    bo_msm->gpu_mapped = 0;	
+    bo_msm->gpu_mapped = 0;
 
     bo_msm->memtype = tbm_bo_get_memtype(bo_msm);
     DBG("[libtbm-msm8974:%d] %s  Get memtype = %d\n", getpid(), __FUNCTION__, bo_msm->memtype);
@@ -524,7 +527,7 @@ tbm_msm8974_funcs_bo_import(tbm_bo bo, unsigned int key)
     }
 #endif
 
-	DBG("[%s] buffer->name=%d is imported!\n",  __FUNCTION__, key);
+    DBG("[%s] buffer->name=%d is imported!\n",  __FUNCTION__, key);
     return (void *)bo_msm;
 }
 
@@ -700,9 +703,23 @@ tbm_msm8974_funcs_bo_map(tbm_bo bo, int device, int opt)
     }
     else if( device == TBM_DEVICE_3D )
     {
+#ifdef USE_GENLOCK
+        if(opt == TBM_OPTION_VENDOR)
+        {
+          DBG(" ===== [libtbm-msm8974:< %s : %d >  genlockPrivFd = %d \n",  __FUNCTION__, __LINE__, bo_msm->gLockData.genlockPrivFd);
+          ret.s32 = (uint32_t)bo_msm->gLockData.genlockPrivFd;
+        }
+        else
+        {
+          _tbm_msm8974_funcs_bo_map_gpu(bo_msm);
+          ret.u32 = (uint32_t)bo_msm->gpuaddr[bo_msm->active];
+
+        }
+#else
         _tbm_msm8974_funcs_bo_map_gpu(bo_msm);
         // FIXME: need to verify bo_msm->active!!
         ret.u32 = (uint32_t)bo_msm->gpuaddr[bo_msm->active];
+#endif
     }
     else if( device == TBM_DEVICE_2D || device == TBM_DEVICE_MM )
     {
@@ -771,7 +788,7 @@ tbm_msm8974_bo_lock(tbm_bo bo, int device, int option)
     tbm_bo_msm *bo_msm;
     genlock_lock_type_t gLockType=0;
 
-    if( option == TBM_OPTION_READ )
+    if( option == TBM_OPTION_READ || option ==  TBM_OPTION_VENDOR )
         gLockType = GENLOCK_READ_LOCK;
     else
         gLockType = GENLOCK_WRITE_LOCK;
@@ -799,8 +816,10 @@ tbm_msm8974_bo_lock(tbm_bo bo, int device, int option)
     else
     {
         DBG (" %s:%d GEN LOCK flink_id=%d lockfd=%d, handle=%d\n",
-                __FUNCTION__, __LINE__, bo_msm->name,
-                bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    			 __FUNCTION__, __LINE__, bo_msm->name,
+    			bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+        if( option ==  TBM_OPTION_VENDOR )
+            bo_msm->opt_vendor_set += 1;
     }
 #endif
 	return 1;
@@ -822,6 +841,19 @@ tbm_msm8974_bo_unlock(tbm_bo bo)
         DBG(" error: bo_msm->gLockData is not initialied\n");
         return -1;
     }
+
+
+#ifdef USE_GENLOCK
+    if (bo_msm->opt_vendor_set > 0)
+    {
+      DBG(" %s:%d bo_msm->gLockData.opt_vendor_set is set. Unlock shall be done by egl core.\n",__FUNCTION__, __LINE__);
+      //Resetting the vendor flag
+      bo_msm->opt_vendor_set -= 1;
+
+      //No unlock operation. Sending Success.
+      return 1;
+    }
+#endif
 
     DBG (" %s:%d GEN TRY UNLOCK flink_id=%d lockfd=%d, handle=%d\n",
 			 __FUNCTION__, __LINE__, bo_msm->name,

@@ -2,7 +2,7 @@
 AC_PREREQ(2.60)
 
 AC_INIT([libtbm-msm],
-	version-1.0.1,
+	version-1.0.2,
 	[],
 	libtbm-msm)
 
