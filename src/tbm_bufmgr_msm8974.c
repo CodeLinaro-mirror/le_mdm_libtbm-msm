@@ -49,17 +49,22 @@
 #include <xf86drm.h>
 
 #include <drm/kgsl_drm.h>
-#include <genlock.h>
 
+#ifdef USE_GENLOCK
+#include <genlock.h>
+#endif
+
+#define DEBUG
+#define GENLOCK_FD
+
+//dlog not part of build system
 #undef DEBUG
-#define ALIGN(_v, _d) (((_v) + ((_d) - 1)) & ~((_d) - 1))
 
 #ifdef DEBUG
 #define LOG_TAG	"TBM_BACKEND"
 #include <dlog.h>
 static int bDebug = 0;
-//#define DBG(...) if(bDebug&0x1) fprintf(stderr, __VA_ARGS__)
-#define DBG(...)    if(bDebug&01) LOGD(__VA_ARGS__)
+#define DBG(...) if(bDebug&0x1) LOGD(__VA_ARGS__)
 #else
 #define DBG(...)
 #endif
@@ -78,12 +83,28 @@ static int bDebug = 0;
     }\
 }
 
-
 #define MSM_DRM_MEMTYPE_EBI          0
 #define MSM_DRM_MEMTYPE_SMI          1
 #define MSM_DRM_MEMTYPE_KMEM         2
 #define MSM_DRM_MEMTYPE_KMEM_NOCACHE 3
 #define MSM_DRM_MEMTYPE_SECURE         4
+
+
+#ifdef USE_CACHE
+//TBM OPTIONS FOR CACHE STATE
+#define TBM_MSM8974_IS_NONE         (0)    // set default value
+#define TBM_MSM8974_IS_DIRTY        (1<<0) // set this bit if buffer is dirtied/accessed by CPU
+#define TBM_MSM8974_IS_INVALID      (1<<1) // set this bit if buffer was accessed by GPU
+
+
+#define BO_IS_CACHEABLE(bo_msm) ((bo_msm->flags & TBM_BO_NONCACHABLE)?0:1)
+#define TBM_MSM8974_IS_CACHE_DIRTY(cache) ((cache & TBM_MSM8974_IS_DIRTY)?(1):(0))
+#define TBM_MSM8974_IS_CACHE_INV(cache) ((cache & TBM_MSM8974_IS_INVALID)?(1):(0))
+#define TBM_MSM8974_IS_FLUSH_INV(cache) ((cache & TBM_CACHE_INV)?(1):(0))
+#define TBM_MSM8974_IS_FLUSH_CLN(cache) ((cache & TBM_CACHE_CLN)?(1):(0))
+#endif
+
+
 
 typedef struct _tbm_bo_msm
 {
@@ -102,10 +123,16 @@ typedef struct _tbm_bo_msm
     int active;					/*!< Currently active sub-buffer in the object */
     unsigned long long offset;	/*!< Mmap() offset for the object */
     int gpu_mapped;                    /*!< Flag if the current bo was mapped */
+#ifdef USE_CACHE
+    /* for cache control */
+    int cache_state;
+#endif
 #ifdef USE_GENLOCK
 	genlock_data_t gLockData;
 	genlock_lock_type_t gLockType;
-    int opt_vendor_set;
+#ifdef GENLOCK_FD
+        int opt_vendor_set;
+#endif
 #endif
 }tbm_bo_msm;
 
@@ -128,6 +155,218 @@ char* STR_DEVICE[]=
 
 static unsigned int
 tbm_msm8974_funcs_bo_export(tbm_bo bo);
+
+#ifdef USE_CACHE
+static int
+_tbm_msm8974_save_state(tbm_bo_msm *bo_msm);
+
+static int
+_tbm_msm8974_bo_cache_init(tbm_bo_msm * bo_msm)
+{
+    MSM_RETURN_VAL_IF_FAIL (bo_msm != NULL, 0);
+    int ret = 0;
+
+    bo_msm->cache_state = TBM_MSM8974_IS_NONE;
+
+    ret = _tbm_msm8974_save_state(bo_msm);
+
+    return ret;
+}
+
+static int
+_tbm_msm8974_bo_set_data(int fd, uint32_t priv_data, uint32_t handle)
+{
+    int err;
+    struct drm_kgsl_gem_userdata arg;
+    int ret = 0;
+
+    arg.priv_data = priv_data;
+    arg.handle = handle;
+    err = ioctl (fd, DRM_IOCTL_KGSL_GEM_SET_USERDATA, &arg);
+    if (err)
+    {
+#ifdef DEBUG
+        LOGD("[libtbm-msm8974:%d] "
+             "IOCTL  FAILED (%s) %s:%d key:%d data = %d \n",
+                getpid(), strerror(errno), __FUNCTION__, __LINE__, handle, priv_data);
+#endif
+        ret = 0;
+    }
+
+#ifdef DEBUG
+    LOGD("<%s : %d>  fd: %d, key = %d,  data = %d \n", __func__, __LINE__, fd, handle, priv_data);
+#endif
+    return ret;
+}
+
+
+static int
+_tbm_msm8974_bo_get_data(int fd, uint32_t handle)
+{
+    int err;
+    struct drm_kgsl_gem_userdata arg;
+
+    arg.handle = handle;
+    err = ioctl (fd, DRM_IOCTL_KGSL_GEM_GET_USERDATA, &arg);
+    if (err)
+    {
+#ifdef DEBUG
+        LOGD("[libtbm-msm8974:%d] "
+             "IOCTL  FAILED (%s) %s:%d key:%d  arg.priv_data= %d  \n",
+                getpid(), strerror(errno), __FUNCTION__, __LINE__, handle,arg.priv_data);
+#endif
+        return 0;
+    }
+#ifdef DEBUG
+    LOGD(" <%s : %d>  fd: %d, key = %d  data = %d  \n", __func__, __LINE__, fd, handle,arg.priv_data);
+#endif
+    return arg.priv_data;
+}
+
+static int
+_tbm_msm8974_save_state(tbm_bo_msm *bo_msm)
+{
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, -1);
+    int ret = 0;
+    /* save the access type of the cache/memory */
+#ifdef DEBUG
+    LOGD("<%s : %d>  fd: %d  \n", __func__, __LINE__, bo_msm->fd);
+#endif
+    ret = _tbm_msm8974_bo_set_data(bo_msm->fd, bo_msm->cache_state ,bo_msm->handle);
+    return ret;
+}
+
+static int
+_tbm_msm8974_bo_cache_flush(tbm_bo_msm *bo_msm, int flags)
+{
+  int err;
+  struct drm_kgsl_gem_cache_ops cache_op= {0, };
+
+  cache_op.handle = bo_msm->handle;
+  cache_op.vaddr = bo_msm->hostptr;
+  cache_op.length = bo_msm->size;
+
+
+  /* if bo_msm is null, do cache_flush_all */
+  if(bo_msm)
+  {
+    cache_op.handle = bo_msm->handle;
+    cache_op.vaddr = bo_msm->hostptr;
+    cache_op.length = bo_msm->size;
+  }
+  else
+  {
+    flags = TBM_CACHE_FLUSH_ALL;
+    cache_op.flags = 0;
+    cache_op.vaddr = 0;
+    cache_op.length = 0;
+  }
+
+  if (flags & TBM_CACHE_INV)
+  {
+    if (flags & TBM_CACHE_CLN)
+      cache_op.flags |= DRM_KGSL_GEM_CLEAN_INV_CACHES;
+    else
+      cache_op.flags |= DRM_KGSL_GEM_INV_CACHES;
+  }
+  else if (flags & TBM_CACHE_CLN)
+  {
+      cache_op.flags |= DRM_KGSL_GEM_CLEAN_CACHES;
+  }
+
+#ifdef DEBUG
+  LOGD("<%s : %d>  fd: %d, cache_op.flags = %d  \n", __func__, __LINE__, bo_msm->fd, cache_op.flags);
+#endif
+
+  err = ioctl (bo_msm->fd, DRM_IOCTL_KGSL_GEM_CACHE_OPS, &cache_op);
+  if (err)
+  {
+#ifdef DEBUG
+    LOGD("[libtbm-msm8974:%d] "
+        " IOCTL  FAILED (%s) %s:%d key:%d flag : DRM_KGSL_GEM_CACHE_MASK \n",
+        getpid(), strerror(errno), __FUNCTION__, __LINE__, bo_msm->handle);
+#endif
+    return 0;
+  }
+
+  return 1;
+}
+
+/* Check if need flush. If needed then fush otherwise return. */
+static int
+tbm_msm8974_bo_cache_control_op(tbm_bo_msm *bo_msm, int device, int opt)
+{
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, -1);
+
+    char need_cache_op = 0;
+    int ret = 0;
+
+    /* get cache state of a bo */
+    bo_msm->cache_state = _tbm_msm8974_bo_get_data (bo_msm->fd, bo_msm->handle);
+
+#ifdef DEBUG
+    LOGD("[libtbm-msm8974:%d]  cache(DIRTY : %d, INV : %d)....flush type :(INVALIDATE : %d , CLEAN : %d )  OPT = %d  \n", getpid(),
+        TBM_MSM8974_IS_CACHE_DIRTY(bo_msm->cache_state),
+        TBM_MSM8974_IS_CACHE_INV(bo_msm->cache_state),
+        TBM_MSM8974_IS_FLUSH_INV(need_cache_op),
+        TBM_MSM8974_IS_FLUSH_CLN(need_cache_op),
+        opt
+        );
+#endif
+
+    if (device == TBM_DEVICE_CPU) /* check if CPU accessing cache */
+    {
+      if((bo_msm->cache_state & TBM_MSM8974_IS_INVALID))
+      {
+        need_cache_op = TBM_CACHE_INV;
+      }
+
+      if (opt & TBM_OPTION_WRITE)
+      {
+        /* set is dirty */
+        bo_msm->cache_state &= ~TBM_MSM8974_IS_INVALID;
+        bo_msm->cache_state |= TBM_MSM8974_IS_DIRTY;
+      }
+    }
+    else /* GPU accessing the memory */
+    {
+      if(bo_msm->cache_state & TBM_MSM8974_IS_DIRTY)
+      {
+        /* Set the INVALID bit whenever GPU access memory */
+
+        if (opt & TBM_OPTION_WRITE)
+        {
+          need_cache_op = TBM_CACHE_CLN | TBM_CACHE_INV;
+          bo_msm->cache_state &= ~TBM_MSM8974_IS_DIRTY;
+          bo_msm->cache_state |= TBM_MSM8974_IS_INVALID;
+        }
+        else /* READ OPERATION */
+        {
+          need_cache_op = TBM_CACHE_CLN ;
+        }
+      }
+    }
+#ifdef DEBUG
+    LOGD("\033[31m" "[libtbm-msm8974:%d]  cache(DIRTY : %d, INV : %d)....flush type :(INVALIDATE : %d , CLEAN : %d ) ) \033[0m  \n", getpid(),
+        TBM_MSM8974_IS_CACHE_DIRTY(bo_msm->cache_state),
+        TBM_MSM8974_IS_CACHE_INV(bo_msm->cache_state),
+        TBM_MSM8974_IS_FLUSH_INV(need_cache_op),
+        TBM_MSM8974_IS_FLUSH_CLN(need_cache_op)
+        );
+#endif
+
+    if (need_cache_op)
+    {
+      /* call backend cache flush */
+      _tbm_msm8974_bo_cache_flush(bo_msm, need_cache_op);
+
+      /* set data with the appropriate access type bit */
+      ret = _tbm_msm8974_save_state(bo_msm);
+    }
+    return ret;
+}
+
+#endif
 
 static int
 tbm_bo_set_memtype(tbm_bo_msm *bo_msm)
@@ -251,8 +490,8 @@ _tbm_bo_free(tbm_bo_msm *bo_msm)
         DBG("[PID=%d][%s:%d] genlock_release_lock call. handle=%d privFd=%d\n", getpid(), __FUNCTION__, __LINE__,bo_msm->gLockData.genlockHandle, bo_msm->gLockData.genlockPrivFd);
         if( genlock_release_lock(&bo_msm->gLockData) != GENLOCK_NO_ERROR )
         {
-            DBG(" error %s:%d genlock_release_lock failed\n", __FUNCTION__, __LINE__);
-            DBG(" %s  Reason : %s\n", __FUNCTION__, strerror(errno));
+            DBG("[libtbm-msm8974:%d] error %s:%d genlock_release_lock failed\n", getpid(),__FUNCTION__, __LINE__);
+            DBG("[libtbm-msm8974:%d] %s  Reason : %s\n", getpid(),__FUNCTION__, strerror(errno));
         }
 
         bo_msm->gLockData.genlockHandle = 0;
@@ -284,6 +523,9 @@ tbm_msm8974_funcs_bo_free(tbm_bo bo)
     bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
     MSM_RETURN_IF_FAIL (bo_msm!=NULL);
 
+#ifdef USE_GENLOCK
+    DBG("[libtbm-msm8974:%d][%s:%d] genlock_release_lock will be call. handle=%d privFd=%d flink_id=%d\n", getpid(), __FUNCTION__, __LINE__,bo_msm->gLockData.genlockHandle, bo_msm->gLockData.genlockPrivFd,  tbm_msm8974_funcs_bo_export(bo));
+#endif
     _tbm_bo_free(bo_msm);
 
     return;
@@ -353,8 +595,10 @@ tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
 
     if( flags == TBM_BO_VENDOR )
         bo_msm->memtype = MSM_DRM_MEMTYPE_SECURE;
-    else
+    else if( flags == TBM_BO_NONCACHABLE )
         bo_msm->memtype = MSM_DRM_MEMTYPE_KMEM_NOCACHE;
+	else
+        bo_msm->memtype = MSM_DRM_MEMTYPE_KMEM;
 
     DBG("[libtbm-msm8974:%d] %s  Set memtype = %d\n", getpid(), __FUNCTION__, bo_msm->memtype);
     tbm_bo_set_memtype(bo_msm);
@@ -387,7 +631,7 @@ tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
         }
         bo_msm->ion_fd = ionfdioctl.ion_fd;
     }
-    DBG("[libtbm-msm8974:%d] %s  Success!!\n", getpid(), __FUNCTION__);
+
 #ifdef USE_GENLOCK
     bo_msm->gLockData.genlockPrivFd = 0;
     bo_msm->gLockData.genlockHandle = 0;
@@ -402,21 +646,28 @@ tbm_msm8974_funcs_bo_alloc(tbm_bo bo, int size, int flags)
     }
     else
     {
-        DBG (" %s:%d genlock_create_lock is success. lockfd=%d, handle=%d\n",
-            __FUNCTION__, __LINE__,
-            bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
-
-        glockinfo.handle = bo_msm->handle;
-        glockinfo.glockhandle[0] = bo_msm->gLockData.genlockPrivFd;
-        ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_SET_GLOCK_HANDLES_INFO, &glockinfo);
-        if( ret < 0 )
-        {
-            DBG (" %s:%d GEM_SET_GLOCK_HANDLES_INFO failed\n", __FUNCTION__, __LINE__);
-            DBG(" %s  Reason : %s\n", __FUNCTION__, strerror(errno));
-        }
+      DBG (" %s:%d genlock_create_lock is success. lockfd=%d, handle=%d\n",
+          __FUNCTION__, __LINE__,
+          bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+      glockinfo.handle = bo_msm->handle;
+      glockinfo.glockhandle[0] = bo_msm->gLockData.genlockPrivFd;
+      ret = ioctl(bo_msm->fd, DRM_IOCTL_KGSL_GEM_SET_GLOCK_HANDLES_INFO, &glockinfo);
+      if( ret < 0 )
+      {
+        DBG (" %s:%d GEM_SET_GLOCK_HANDLES_INFO failed\n", __FUNCTION__, __LINE__);
+        DBG(" %s  Reason : %s\n", __FUNCTION__, strerror(errno));
+      }
     }
+        DBG("  [libtbm-msm8974:< %s : %d >  genlockPrivFd = %d \n",  __FUNCTION__, __LINE__, bo_msm->gLockData.genlockPrivFd);
 #endif
-    DBG(" %s  Success!!\n", __FUNCTION__);
+
+
+#ifdef USE_CACHE
+    /***************** Init Cache ops*************************/
+    _tbm_msm8974_bo_cache_init(bo_msm);
+#endif
+
+    DBG("[libtbm-msm8974:%d] %s  Success!!\n", getpid(), __FUNCTION__);
 
     return (void *)bo_msm;
 }
@@ -527,7 +778,7 @@ tbm_msm8974_funcs_bo_import(tbm_bo bo, unsigned int key)
     }
 #endif
 
-    DBG("[%s] buffer->name=%d is imported!\n",  __FUNCTION__, key);
+    DBG("[libtbm-msm8974:%d][%s] buffer->name=%d is imported!\n", getpid(), __FUNCTION__, key);
     return (void *)bo_msm;
 }
 
@@ -678,64 +929,72 @@ static int _tbm_msm8974_funcs_bo_map_gpu(tbm_bo_msm *bo_msm)
 static tbm_bo_handle
 tbm_msm8974_funcs_bo_map(tbm_bo bo, int device, int opt)
 {
-    MSM_RETURN_VAL_IF_FAIL (bo!=NULL, (tbm_bo_handle) NULL);
+  MSM_RETURN_VAL_IF_FAIL (bo!=NULL, (tbm_bo_handle) NULL);
 
-    tbm_bo_msm *bo_msm;
-    tbm_bo_handle ret;
+  tbm_bo_msm *bo_msm;
+  tbm_bo_handle ret;
 
-    bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
-    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, (tbm_bo_handle) NULL);
+  bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
+  MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, (tbm_bo_handle) NULL);
 
-    if( bo_msm->memtype == MSM_DRM_MEMTYPE_SECURE )
+  if( bo_msm->memtype == MSM_DRM_MEMTYPE_SECURE )
+  {
+    if( device == TBM_DEVICE_CPU || device == TBM_DEVICE_3D )
     {
-        if( device == TBM_DEVICE_CPU || device == TBM_DEVICE_3D )
-        {
-            DBG("[libtbm-msm8974:%d] %s:%d MSM_DRM_MEMTYPE_SECURE is not support %s device\n", getpid(), __FUNCTION__, __LINE__, STR_DEVICE[device]);
-            return (tbm_bo_handle) NULL;
-        }
+      DBG("[libtbm-msm8974:%d] %s:%d MSM_DRM_MEMTYPE_SECURE is not support %s device\n", getpid(), __FUNCTION__, __LINE__, STR_DEVICE[device]);
+      return (tbm_bo_handle) NULL;
     }
+  }
 
-    if( device == TBM_DEVICE_CPU )
-    {
-        _tbm_msm8974_funcs_bo_map_cpu(bo_msm);
-        // FIXME: need to verify bo_msm->active!!
-	 ret.ptr = bo_msm->virtaddr[bo_msm->active];;
-    }
-    else if( device == TBM_DEVICE_3D )
-    {
+  if( device == TBM_DEVICE_CPU )
+  {
+    _tbm_msm8974_funcs_bo_map_cpu(bo_msm);
+    // FIXME: need to verify bo_msm->active!!
+    ret.ptr = bo_msm->virtaddr[bo_msm->active];;
+  }
+  else if( device == TBM_DEVICE_3D )
+  {
 #ifdef USE_GENLOCK
-        if(opt == TBM_OPTION_VENDOR)
-        {
-          DBG(" ===== [libtbm-msm8974:< %s : %d >  genlockPrivFd = %d \n",  __FUNCTION__, __LINE__, bo_msm->gLockData.genlockPrivFd);
-          ret.s32 = (uint32_t)bo_msm->gLockData.genlockPrivFd;
-        }
-        else
-        {
-          _tbm_msm8974_funcs_bo_map_gpu(bo_msm);
-          ret.u32 = (uint32_t)bo_msm->gpuaddr[bo_msm->active];
-
-        }
-#else
-        _tbm_msm8974_funcs_bo_map_gpu(bo_msm);
-        // FIXME: need to verify bo_msm->active!!
-        ret.u32 = (uint32_t)bo_msm->gpuaddr[bo_msm->active];
-#endif
-    }
-    else if( device == TBM_DEVICE_2D || device == TBM_DEVICE_MM )
+    if(opt == TBM_OPTION_VENDOR)
     {
-        ret.s32 = (uint32_t)bo_msm->ion_fd;
-    }
-    else if( device == TBM_DEVICE_DEFAULT )
-    {
-        ret.u32 = (uint32_t)bo_msm->handle;
+      DBG("  [libtbm-msm8974:< %s : %d >  genlockPrivFd = %d \n",  __FUNCTION__, __LINE__, bo_msm->gLockData.genlockPrivFd);
+      ret.s32 = (uint32_t)bo_msm->gLockData.genlockPrivFd;
+      DBG("tbm_msm8974_funcs_bo_map]   bo_msm->opt_vendor_set = %d ,  genlockPrivFd = %d ", bo_msm->opt_vendor_set,bo_msm->gLockData.genlockPrivFd );
     }
     else
     {
-        DBG("[libtbm-msm8974:%d] error %s:%d Device(%s) is not supported in tbm_msm\n", getpid(), __FUNCTION__, __LINE__, STR_DEVICE[device]);
-        return (tbm_bo_handle) NULL;
+      _tbm_msm8974_funcs_bo_map_gpu(bo_msm);
+      // FIXME: need to verify bo_msm->active!!
+      ret.u32 = (uint32_t)bo_msm->gpuaddr[bo_msm->active];
     }
+#else
+    _tbm_msm8974_funcs_bo_map_gpu(bo_msm);
+    // FIXME: need to verify bo_msm->active!!
+    ret.u32 = (uint32_t)bo_msm->gpuaddr[bo_msm->active];
+#endif
+  }
+  else if( device == TBM_DEVICE_2D || device == TBM_DEVICE_MM )
+  {
+    ret.s32 = (uint32_t)bo_msm->ion_fd;
+  }
+  else if( device == TBM_DEVICE_DEFAULT )
+  {
+    ret.u32 = (uint32_t)bo_msm->handle;
+  }
+  else
+  {
+    DBG("[libtbm-msm8974:%d] error %s:%d Device(%s) is not supported in tbm_msm\n", getpid(), __FUNCTION__, __LINE__, STR_DEVICE[device]);
+    return (tbm_bo_handle) NULL;
+  }
 
-    DBG("[libtbm-msm8974:%d] %s:%d device_type=%d bo_msm->count=%d active=%d\n", getpid(), __FUNCTION__, __LINE__, device, bo_msm->count, bo_msm->active);
+  DBG("[libtbm-msm8974:%d] %s:%d device_type=%d bo_msm->count=%d active=%d\n", getpid(), __FUNCTION__, __LINE__, device, bo_msm->count, bo_msm->active);
+
+#ifdef USE_CACHE
+    /* Perform Cache Control Operationh */
+    if(!opt)
+      tbm_msm8974_bo_cache_control_op(bo_msm, device, opt);
+#endif
+
     return ret;
 }
 
@@ -755,7 +1014,17 @@ static int
 tbm_msm8974_funcs_bo_unmap(tbm_bo bo)
 {
     /* To be implemented .. */
-    return 1;
+    tbm_bo_msm *bo_msm = NULL;
+    int ret = 0;
+    bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
+    MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, 0);
+
+#ifdef USE_CACHE
+    /* update the cache state of the bo */
+    ret = _tbm_msm8974_save_state(bo_msm);
+#endif
+
+    return ret;
 }
 
 static int
@@ -803,13 +1072,13 @@ tbm_msm8974_bo_lock(tbm_bo bo, int device, int option)
     }
 
     DBG (" %s:%d GEN TRY LOCK flink_id=%d lockfd=%d, handle=%d\n",
-                __FUNCTION__, __LINE__, bo_msm->name,
-                bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    		 __FUNCTION__, __LINE__, bo_msm->name,
+    		bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
     if( genlock_lock_buffer(&bo_msm->gLockData, gLockType, GENLOCK_MAX_TIMEOUT)!= GENLOCK_NO_ERROR)
     {
         DBG (" %s:%d Unable to take [%d] lock. flink id=%d lockfd=%d lockhandle=%d\n",
-                 __FUNCTION__, __LINE__, gLockType,
-                 bo_msm->name, bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+    			 __FUNCTION__, __LINE__, gLockType,
+    			bo_msm->name, bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
         DBG(" %s  Reason : %s\n",  __FUNCTION__, strerror(errno));
         return -1;
     }
@@ -818,8 +1087,11 @@ tbm_msm8974_bo_lock(tbm_bo bo, int device, int option)
         DBG (" %s:%d GEN LOCK flink_id=%d lockfd=%d, handle=%d\n",
     			 __FUNCTION__, __LINE__, bo_msm->name,
     			bo_msm->gLockData.genlockPrivFd, bo_msm->gLockData.genlockHandle);
+#ifdef GENLOCK_FD
+
         if( option ==  TBM_OPTION_VENDOR )
-            bo_msm->opt_vendor_set += 1;
+           bo_msm->opt_vendor_set += 1;
+#endif
     }
 #endif
 	return 1;
@@ -841,18 +1113,19 @@ tbm_msm8974_bo_unlock(tbm_bo bo)
         DBG(" error: bo_msm->gLockData is not initialied\n");
         return -1;
     }
-
-
 #ifdef USE_GENLOCK
+#ifdef GENLOCK_FD
     if (bo_msm->opt_vendor_set > 0)
     {
-      DBG(" %s:%d bo_msm->gLockData.opt_vendor_set is set. Unlock shall be done by egl core.\n",__FUNCTION__, __LINE__);
+      DBG(" error: bo_msm->gLockData.opt_vendor_set is set. Unlock shall be done by egl core.\n");
       //Resetting the vendor flag
       bo_msm->opt_vendor_set -= 1;
 
       //No unlock operation. Sending Success.
       return 1;
+
     }
+#endif
 #endif
 
     DBG (" %s:%d GEN TRY UNLOCK flink_id=%d lockfd=%d, handle=%d\n",
@@ -959,7 +1232,7 @@ init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
     bufmgr_backend->bo_lock = NULL;
     bufmgr_backend->bo_lock2 = tbm_msm8974_bo_lock; /* bo_lock2 has device and opt parameter */
     bufmgr_backend->bo_unlock = tbm_msm8974_bo_unlock;
-    
+
     if (!tbm_backend_init (bufmgr, bufmgr_backend))
     {
         fprintf (stderr, "[libtbm-msm:%d] error: Fail to init backend!\n", getpid());
