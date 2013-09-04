@@ -1,8 +1,8 @@
 
 AC_PREREQ(2.60)
 
-AC_INIT([libtbm-msm],
-	version-1.0.3,
+AC_INIT([libtbm-msm8974],
+	version-1.0.4,
 	[],
 	libtbm-msm)
 
@@ -26,6 +26,7 @@ AC_FUNC_ALLOCA
 # Enable quiet compiles on automake 1.11.
 m4_ifdef([AM_SILENT_RULES], [AM_SILENT_RULES([yes])])
 
+
 PKG_CHECK_MODULES(LIBTBM, [libtbm])
 PKG_CHECK_MODULES(LIBDRM, libdrm)
 
@@ -35,21 +36,21 @@ AC_SUBST(LIBTBM_MSM_CFLAGS)
 AC_SUBST(LIBTBM_MSM_LIBS)
 
 AC_ARG_ENABLE(cache,
-		AC_HELP_STRING([--disable-genlock], [Disable Genlock support]),
-		[CACHE=no],
-		[CACHE=yes])
+	      AC_HELP_STRING([--disable-genlock], [Disable Genlock support]),
+	      [CACHE=no],
+	      [CACHE=yes])
 
 CACHE=yes
 
 if test "$CACHE" = yes; then
-	AC_DEFINE(USE_CACHE, 1, [Cache Control supported])
+       AC_DEFINE(USE_CACHE, 1, [Cache Control supported])
 fi
 
 
 
 AC_ARG_WITH([genlock],
 	    AC_HELP_STRING([--with-genlock=@<:@dir@:>@],
-			   [Specify the location of the genlock driver]),
+			   [Specify the location of the Adreno driver]),
 			   [genlockprefix=$withval],
 	    [genlockprefix=${SYSROOT}/${prefix}])
 
