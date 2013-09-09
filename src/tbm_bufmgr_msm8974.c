@@ -51,7 +51,7 @@
 #include <drm/kgsl_drm.h>
 
 #ifdef USE_GENLOCK
-#include <genlock.h>
+#include "genlock.h"
 #endif
 
 #define DEBUG
@@ -186,7 +186,7 @@ _tbm_msm8974_bo_set_data(int fd, uint32_t priv_data, uint32_t handle)
     if (err)
     {
 #ifdef DEBUG
-        LOGD("[libtbm-msm8974:%d] "
+        DBG("[libtbm-msm8974:%d] "
              "IOCTL  FAILED (%s) %s:%d key:%d data = %d \n",
                 getpid(), strerror(errno), __FUNCTION__, __LINE__, handle, priv_data);
 #endif
@@ -194,7 +194,7 @@ _tbm_msm8974_bo_set_data(int fd, uint32_t priv_data, uint32_t handle)
     }
 
 #ifdef DEBUG
-    LOGD("<%s : %d>  fd: %d, key = %d,  data = %d \n", __func__, __LINE__, fd, handle, priv_data);
+    DBG("<%s : %d>  fd: %d, key = %d,  data = %d \n", __func__, __LINE__, fd, handle, priv_data);
 #endif
     return ret;
 }
@@ -211,14 +211,14 @@ _tbm_msm8974_bo_get_data(int fd, uint32_t handle)
     if (err)
     {
 #ifdef DEBUG
-        LOGD("[libtbm-msm8974:%d] "
+        DBG("[libtbm-msm8974:%d] "
              "IOCTL  FAILED (%s) %s:%d key:%d  arg.priv_data= %d  \n",
                 getpid(), strerror(errno), __FUNCTION__, __LINE__, handle,arg.priv_data);
 #endif
         return 0;
     }
 #ifdef DEBUG
-    LOGD(" <%s : %d>  fd: %d, key = %d  data = %d  \n", __func__, __LINE__, fd, handle,arg.priv_data);
+    DBG(" <%s : %d>  fd: %d, key = %d  data = %d  \n", __func__, __LINE__, fd, handle,arg.priv_data);
 #endif
     return arg.priv_data;
 }
@@ -230,7 +230,7 @@ _tbm_msm8974_save_state(tbm_bo_msm *bo_msm)
     int ret = 0;
     /* save the access type of the cache/memory */
 #ifdef DEBUG
-    LOGD("<%s : %d>  fd: %d  \n", __func__, __LINE__, bo_msm->fd);
+    DBG("<%s : %d>  fd: %d  \n", __func__, __LINE__, bo_msm->fd);
 #endif
     ret = _tbm_msm8974_bo_set_data(bo_msm->fd, bo_msm->cache_state ,bo_msm->handle);
     return ret;
@@ -275,14 +275,14 @@ _tbm_msm8974_bo_cache_flush(tbm_bo_msm *bo_msm, int flags)
   }
 
 #ifdef DEBUG
-  LOGD("<%s : %d>  fd: %d, cache_op.flags = %d  \n", __func__, __LINE__, bo_msm->fd, cache_op.flags);
+  DBG("<%s : %d>  fd: %d, cache_op.flags = %d  \n", __func__, __LINE__, bo_msm->fd, cache_op.flags);
 #endif
 
   err = ioctl (bo_msm->fd, DRM_IOCTL_KGSL_GEM_CACHE_OPS, &cache_op);
   if (err)
   {
 #ifdef DEBUG
-    LOGD("[libtbm-msm8974:%d] "
+    DBG("[libtbm-msm8974:%d] "
         " IOCTL  FAILED (%s) %s:%d key:%d flag : DRM_KGSL_GEM_CACHE_MASK \n",
         getpid(), strerror(errno), __FUNCTION__, __LINE__, bo_msm->handle);
 #endif
@@ -305,7 +305,7 @@ tbm_msm8974_bo_cache_control_op(tbm_bo_msm *bo_msm, int device, int opt)
     bo_msm->cache_state = _tbm_msm8974_bo_get_data (bo_msm->fd, bo_msm->handle);
 
 #ifdef DEBUG
-    LOGD("[libtbm-msm8974:%d]  cache(DIRTY : %d, INV : %d)....flush type :(INVALIDATE : %d , CLEAN : %d )  OPT = %d  \n", getpid(),
+    DBG("[libtbm-msm8974:%d]  cache(DIRTY : %d, INV : %d)....flush type :(INVALIDATE : %d , CLEAN : %d )  OPT = %d  \n", getpid(),
         TBM_MSM8974_IS_CACHE_DIRTY(bo_msm->cache_state),
         TBM_MSM8974_IS_CACHE_INV(bo_msm->cache_state),
         TBM_MSM8974_IS_FLUSH_INV(need_cache_op),
@@ -347,7 +347,7 @@ tbm_msm8974_bo_cache_control_op(tbm_bo_msm *bo_msm, int device, int opt)
       }
     }
 #ifdef DEBUG
-    LOGD("\033[31m" "[libtbm-msm8974:%d]  cache(DIRTY : %d, INV : %d)....flush type :(INVALIDATE : %d , CLEAN : %d ) ) \033[0m  \n", getpid(),
+    DBG("\033[31m" "[libtbm-msm8974:%d]  cache(DIRTY : %d, INV : %d)....flush type :(INVALIDATE : %d , CLEAN : %d ) ) \033[0m  \n", getpid(),
         TBM_MSM8974_IS_CACHE_DIRTY(bo_msm->cache_state),
         TBM_MSM8974_IS_CACHE_INV(bo_msm->cache_state),
         TBM_MSM8974_IS_FLUSH_INV(need_cache_op),
@@ -991,7 +991,7 @@ tbm_msm8974_funcs_bo_map(tbm_bo bo, int device, int opt)
 
 #ifdef USE_CACHE
     /* Perform Cache Control Operationh */
-    if(!opt)
+    if(opt)
       tbm_msm8974_bo_cache_control_op(bo_msm, device, opt);
 #endif
 
