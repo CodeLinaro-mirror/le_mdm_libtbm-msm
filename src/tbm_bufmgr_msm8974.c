@@ -236,6 +236,63 @@ _tbm_msm8974_save_state(tbm_bo_msm *bo_msm)
     return ret;
 }
 
+/**
+* @brief Immediate cache operation API (MSM-side)
+* @param[in] tbm_bo_msm *bo_msm : the buffer object
+* @param[in] int flags { TBM_CACHE_INV=0x01, TBM_CACHE_CLN=0x02 } : Cache flag argument
+* @returns cache operation success value
+*/
+
+/* TODO: return value needs pairing with libtbm */
+void *
+tbm_msm8974_bo_cache_flush(tbm_bo bo, int flags)
+{
+  int err;
+  struct drm_kgsl_gem_cache_ops cache_op;
+  tbm_bo_msm *bo_msm;
+  bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
+
+  cache_op.handle = bo_msm->handle;
+  cache_op.vaddr = bo_msm->hostptr;
+  cache_op.length = bo_msm->size;
+
+  //Intializing flags
+  cache_op.flags = 0;
+
+  if (flags & TBM_CACHE_INV)
+  {
+   if(flags & TBM_CACHE_CLN)
+   {
+     bo_msm->cache_state |= TBM_MSM8974_IS_DIRTY;
+     cache_op.flags |= DRM_KGSL_GEM_CLEAN_INV_CACHES;
+   }
+   else
+   {
+    bo_msm->cache_state |= TBM_MSM8974_IS_INVALID;
+    cache_op.flags |= DRM_KGSL_GEM_INV_CACHES;
+   }
+  }
+  else if (flags & TBM_CACHE_CLN)
+  {
+    bo_msm->cache_state |= TBM_MSM8974_IS_DIRTY;
+    cache_op.flags |= DRM_KGSL_GEM_CLEAN_CACHES;
+  }
+
+  err = ioctl (bo_msm->fd, DRM_IOCTL_KGSL_GEM_CACHE_OPS, &cache_op);
+
+  if (err)
+  {
+#ifdef DEBUG
+    DBG("[libtbm-msm8974:%d] "
+        " IOCTL  FAILED (%s) %s:%d key:%d flag : DRM_KGSL_GEM_CACHE_MASK \n",
+        getpid(), strerror(errno), __FUNCTION__, __LINE__, bo_msm->handle);
+#endif
+  }
+
+/* TODO: return value needs pairing with libtbm */
+  return NULL;
+}
+
 static int
 _tbm_msm8974_bo_cache_flush(tbm_bo_msm *bo_msm, int flags)
 {
@@ -1227,7 +1284,8 @@ init_tbm_bufmgr_priv(tbm_bufmgr bufmgr, int fd)
     bufmgr_backend->bo_get_handle = tbm_msm8974_funcs_bo_get_handle,
     bufmgr_backend->bo_map = tbm_msm8974_funcs_bo_map,
     bufmgr_backend->bo_unmap = tbm_msm8974_funcs_bo_unmap,
-    bufmgr_backend->bo_cache_flush = NULL,
+/* TODO: return value needs pairing with libtbm */
+    bufmgr_backend->bo_cache_flush = (void *)tbm_msm8974_bo_cache_flush,
     bufmgr_backend->bo_get_global_key = tbm_msm8974_funcs_bo_get_global_key,
     bufmgr_backend->bo_lock = NULL;
     bufmgr_backend->bo_lock2 = tbm_msm8974_bo_lock; /* bo_lock2 has device and opt parameter */
