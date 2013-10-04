@@ -247,10 +247,17 @@ _tbm_msm8974_save_state(tbm_bo_msm *bo_msm)
 void *
 tbm_msm8974_bo_cache_flush(tbm_bo bo, int flags)
 {
+
+  MSM_RETURN_VAL_IF_FAIL (bo!=NULL, 0);
+
   int err;
+  char need_cache_op = 0;
   struct drm_kgsl_gem_cache_ops cache_op;
   tbm_bo_msm *bo_msm;
+
   bo_msm = (tbm_bo_msm *)tbm_backend_get_bo_priv(bo);
+  MSM_RETURN_VAL_IF_FAIL (bo_msm!=NULL, 0);
+
 
   cache_op.handle = bo_msm->handle;
   cache_op.vaddr = bo_msm->hostptr;
@@ -258,6 +265,14 @@ tbm_msm8974_bo_cache_flush(tbm_bo bo, int flags)
 
   //Intializing flags
   cache_op.flags = 0;
+
+  if(flags & TBM_OPTION_VENDOR)
+  {
+     /* get cache state of a bo */
+     bo_msm->cache_state = _tbm_msm8974_bo_get_data (bo_msm->fd, bo_msm->handle);
+     if(TBM_MSM8974_IS_CACHE_DIRTY(bo_msm->cache_state))
+       need_cache_op = 1;
+  }
 
   if (flags & TBM_CACHE_INV)
   {
@@ -278,16 +293,29 @@ tbm_msm8974_bo_cache_flush(tbm_bo bo, int flags)
     cache_op.flags |= DRM_KGSL_GEM_CLEAN_CACHES;
   }
 
-  err = ioctl (bo_msm->fd, DRM_IOCTL_KGSL_GEM_CACHE_OPS, &cache_op);
-
-  if (err)
+  if(!(flags & TBM_OPTION_VENDOR) || need_cache_op)
   {
+     err = ioctl (bo_msm->fd, DRM_IOCTL_KGSL_GEM_CACHE_OPS, &cache_op);
+
+     if (err)
+     {
 #ifdef DEBUG
-    DBG("[libtbm-msm8974:%d] "
-        " IOCTL  FAILED (%s) %s:%d key:%d flag : DRM_KGSL_GEM_CACHE_MASK \n",
-        getpid(), strerror(errno), __FUNCTION__, __LINE__, bo_msm->handle);
+       DBG("[libtbm-msm8974:%d] "
+          " IOCTL  FAILED (%s) %s:%d key:%d flag : DRM_KGSL_GEM_CACHE_MASK \n",
+          getpid(), strerror(errno), __FUNCTION__, __LINE__, bo_msm->handle);
 #endif
+     }
   }
+
+    /* set data with the appropriate access type bit */
+    err = _tbm_msm8974_save_state(bo_msm);
+    if (err)
+    {
+#ifdef DEBUG
+       DBG("[libtbm-msm8974:%d]%s:%d key:%d  \n",
+          getpid(), __FUNCTION__, __LINE__, bo_msm->handle);
+#endif
+    }
 
 /* TODO: return value needs pairing with libtbm */
   return NULL;
