@@ -1076,7 +1076,7 @@ tbm_msm8974_funcs_bo_map(tbm_bo bo, int device, int opt)
 
 #ifdef USE_CACHE
     /* Perform Cache Control Operationh */
-    if(opt)
+    if(opt && !(opt & TBM_OPTION_VENDOR))
       tbm_msm8974_bo_cache_control_op(bo_msm, device, opt);
 #endif
 
